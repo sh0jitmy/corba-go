@@ -27,7 +27,7 @@ dev-tools:
 	$(GO) install github.com/google/go-licenses@latest
 	$(GO) install github.com/rhysd/actionlint/cmd/actionlint@latest
 	$(GO) install golang.org/x/vuln/cmd/govulncheck@latest
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin $(GOLANG_CI_LINT_VERSION)
+	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b $$(go env GOPATH)/bin $(GOLANG_CI_LINT_VERSION)
 
 .PHONY: goimports
 goimports: fmt
