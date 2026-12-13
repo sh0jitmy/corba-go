@@ -1,5 +1,8 @@
 # Changelog
 
+## [v0.1.2](https://github.com/sh0jitmy/corba-go/compare/v0.1.1...v0.1.2) - 2026-12-13
+- feat: upgrade to Go 1.27.4, refactor ORB/services, add OTel and omniORB E2E tests by @sh0jitmy in https://github.com/sh0jitmy/corba-go/pull/26
+
 ## [v0.1.1](https://github.com/sh0jitmy/corba-go/compare/v0.1.0...v0.1.1) - 2026-06-06
 - Update go by @sh0jitmy in https://github.com/sh0jitmy/corba-go/pull/14
 
