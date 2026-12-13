@@ -67,13 +67,13 @@ int main(int argc, char** argv) {
         rec_in.id = 42;
         rec_in.score = 98.5;
         rec_in.name = CORBA::string_dup("corba-go");
-        rec_in.status = Interop::WARN;
+        rec_in.state = Interop::WARN;
 
         Interop::Record_var rec_out = svc->EchoRecord(rec_in);
         if (rec_out->id != 42 ||
             std::fabs(rec_out->score - 98.5) > 1e-9 ||
             std::string(rec_out->name.in()) != "corba-go" ||
-            rec_out->status != Interop::WARN) {
+            rec_out->state != Interop::WARN) {
             fail("EchoRecord field mismatch");
         }
 

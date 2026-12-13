@@ -16,17 +16,17 @@ const (
 )
 
 type Interop_Record struct {
-	Id     int32
-	Score  float64
-	Name   string
-	Status Interop_Status
+	Id    int32
+	Score float64
+	Name  string
+	State Interop_Status
 }
 
 func (s *Interop_Record) Encode(enc *cdr.Encoder) {
 	enc.EncodeLong(s.Id)
 	enc.EncodeDouble(s.Score)
 	enc.EncodeString(s.Name)
-	enc.EncodeULong(uint32(s.Status))
+	enc.EncodeULong(uint32(s.State))
 }
 
 func (s *Interop_Record) Decode(dec *cdr.Decoder) error {
@@ -54,8 +54,8 @@ func (s *Interop_Record) Decode(dec *cdr.Decoder) error {
 	if err != nil {
 		return err
 	}
-	_tmp_s_Status, err := dec.DecodeULong()
-	s.Status = Interop_Status(_tmp_s_Status)
+	_tmp_s_State, err := dec.DecodeULong()
+	s.State = Interop_Status(_tmp_s_State)
 	_ = err
 	_ = dec
 	if err != nil {

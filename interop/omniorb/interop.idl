@@ -10,7 +10,7 @@ module Interop {
         long id;
         double score;
         string name;
-        Status status;
+        Status state;
     };
 
     typedef sequence<long> LongSeq;

@@ -51,7 +51,7 @@ public:
         out->id = rec.id;
         out->score = rec.score;
         out->name = CORBA::string_dup(rec.name.in());
-        out->status = rec.status;
+        out->state = rec.state;
         return out;
     }
 

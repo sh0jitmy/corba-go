@@ -54,10 +54,10 @@ func (s *serviceImpl) Echo(msg string) (string, error) {
 
 func (s *serviceImpl) EchoRecord(rec *interopgen.Interop_Record) (*interopgen.Interop_Record, error) {
 	return &interopgen.Interop_Record{
-		Id:     rec.Id,
-		Score:  rec.Score,
-		Name:   rec.Name,
-		Status: rec.Status,
+		Id:    rec.Id,
+		Score: rec.Score,
+		Name:  rec.Name,
+		State: rec.State,
 	}, nil
 }
 

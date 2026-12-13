@@ -103,14 +103,14 @@ func run() error {
 	}
 
 	recIn := &interopgen.Interop_Record{
-		Id:     77,
-		Score:  99.25,
-		Name:   "omniORB",
-		Status: interopgen.Interop_Status_WARN,
+		Id:    77,
+		Score: 99.25,
+		Name:  "omniORB",
+		State: interopgen.Interop_Status_WARN,
 	}
 	recOut, err := svc.EchoRecord(recIn)
 	if err != nil || recOut.Id != 77 || math.Abs(recOut.Score-99.25) > 1e-9 ||
-		recOut.Name != "omniORB" || recOut.Status != interopgen.Interop_Status_WARN {
+		recOut.Name != "omniORB" || recOut.State != interopgen.Interop_Status_WARN {
 		return fmt.Errorf("EchoRecord = %+v, err=%w", recOut, err)
 	}
 
