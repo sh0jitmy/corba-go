@@ -15,32 +15,60 @@
 package iiop
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sh0jitmy/corba-go/orb/cdr"
 	"github.com/sh0jitmy/corba-go/orb/giop"
 )
 
+type connState struct {
+	idle atomic.Bool
+}
+
 // Server handles incoming IIOP connections.
 type Server struct {
-	listener net.Listener
+	listener     net.Listener
+	cfg          serverConfig
+	mu           sync.Mutex
+	conns        map[net.Conn]*connState
+	wg           sync.WaitGroup
+	shuttingDown atomic.Bool
 }
 
 // Handler is a function that processes an IIOP request and returns a reply payload.
 type Handler func(objectKey []byte, operation string, reqPayload []byte) (replyPayload []byte, err error)
 
-// NewServer creates and starts a new IIOP server.
-func NewServer(port uint16) (*Server, error) {
-	addr := fmt.Sprintf(":%d", port)
+// NewServer creates and starts a new IIOP server listening on :port.
+func NewServer(port uint16, opts ...ServerOption) (*Server, error) {
+	return NewServerOnAddr(fmt.Sprintf(":%d", port), opts...)
+}
+
+// NewServerOnAddr creates and starts a new IIOP server listening on the given TCP address.
+func NewServerOnAddr(addr string, opts ...ServerOption) (*Server, error) {
+	cfg := defaultServerConfig()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return &Server{listener: l}, nil
+	return &Server{
+		listener: l,
+		cfg:      cfg,
+		conns:    make(map[net.Conn]*connState),
+	}, nil
 }
 
 // Serve starts accepting connections and processing requests using the given handler.
@@ -48,18 +76,125 @@ func (s *Server) Serve(handler Handler) error {
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
+			if s.shuttingDown.Load() {
+				return net.ErrClosed
+			}
 			return err
 		}
-		go s.handleConnection(conn, handler)
+
+		if !s.registerConn(conn) {
+			s.cfg.logger.Warn("rejecting IIOP connection: max connections reached",
+				slog.String("peer", conn.RemoteAddr().String()),
+				slog.Int("max_connections", s.cfg.maxConnections),
+			)
+			_ = conn.Close()
+			continue
+		}
+
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			defer s.unregisterConn(c)
+			s.handleConnection(c, handler)
+		}(conn)
 	}
 }
 
-// Close stops the server.
-func (s *Server) Close() error {
-	if s.listener != nil {
-		return s.listener.Close()
+func (s *Server) registerConn(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shuttingDown.Load() {
+		return false
 	}
-	return nil
+	if s.cfg.maxConnections > 0 && len(s.conns) >= s.cfg.maxConnections {
+		return false
+	}
+	st := &connState{}
+	st.idle.Store(true)
+	s.conns[conn] = st
+	if s.cfg.observer != nil {
+		s.cfg.observer.OnConnectionOpened(conn.RemoteAddr().String())
+	}
+	return true
+}
+
+func (s *Server) unregisterConn(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
+	if s.cfg.observer != nil {
+		s.cfg.observer.OnConnectionClosed(conn.RemoteAddr().String())
+	}
+}
+
+func (s *Server) setConnIdle(conn net.Conn, idle bool) {
+	s.mu.Lock()
+	if st, ok := s.conns[conn]; ok {
+		st.idle.Store(idle)
+	}
+	s.mu.Unlock()
+}
+
+// Shutdown gracefully stops the server, closing idle connections immediately
+// and waiting for in-flight requests until ctx is done.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.shuttingDown.Store(true)
+	var closeErr error
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = err
+		}
+	}
+
+	// Close idle connections immediately so their read loops exit.
+	s.mu.Lock()
+	for c, st := range s.conns {
+		if st.idle.Load() {
+			_ = c.Close()
+		}
+	}
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return closeErr
+	case <-ctx.Done():
+		// Force-close any remaining active connections and return ctx.Err()
+		// without blocking indefinitely on stuck user handlers.
+		s.mu.Lock()
+		for c := range s.conns {
+			_ = c.Close()
+		}
+		s.mu.Unlock()
+		if closeErr != nil {
+			return closeErr
+		}
+		return ctx.Err()
+	}
+}
+
+// Close immediately stops the server and closes all active connections.
+func (s *Server) Close() error {
+	s.shuttingDown.Store(true)
+	var closeErr error
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = err
+		}
+	}
+	s.mu.Lock()
+	for c := range s.conns {
+		_ = c.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+	return closeErr
 }
 
 // Addr returns the address the server is listening on.
@@ -67,175 +202,256 @@ func (s *Server) Addr() net.Addr {
 	return s.listener.Addr()
 }
 
+func (s *Server) readFullWithTimeout(conn net.Conn, buf []byte) error {
+	if s.cfg.readTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(s.cfg.readTimeout)); err != nil {
+			return err
+		}
+	}
+	_, err := io.ReadFull(conn, buf)
+	return err
+}
+
+func (s *Server) writeWithTimeout(conn net.Conn, data []byte) error {
+	if s.cfg.writeTimeout > 0 {
+		if err := conn.SetWriteDeadline(time.Now().Add(s.cfg.writeTimeout)); err != nil {
+			return err
+		}
+	}
+	_, err := conn.Write(data)
+	return err
+}
+
 func (s *Server) handleConnection(conn net.Conn, handler Handler) {
 	defer func() { _ = conn.Close() }()
+	peerAddr := conn.RemoteAddr().String()
 
 	for {
-		// Read GIOP Header
-		headerBuf := make([]byte, 12)
-		_, err := io.ReadFull(conn, headerBuf)
-		if err != nil {
-			if err != io.EOF {
-				log.Printf("Error reading GIOP header: %v", err)
+		if s.shuttingDown.Load() {
+			return
+		}
+		s.setConnIdle(conn, true)
+
+		headerBuf := make([]byte, giop.HeaderSize)
+		if err := s.readFullWithTimeout(conn, headerBuf); err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && !s.shuttingDown.Load() {
+				s.cfg.logger.Error("failed to read GIOP header",
+					slog.String("peer", peerAddr),
+					slog.Any("error", err),
+				)
+				s.recordProtocolError(peerAddr, "header", err)
 			}
 			return
 		}
+
+		s.setConnIdle(conn, false)
 
 		header, err := giop.ReadHeader(headerBuf)
 		if err != nil {
-			log.Printf("Error parsing GIOP header: %v", err)
+			s.cfg.logger.Warn("failed to parse GIOP header",
+				slog.String("peer", peerAddr),
+				slog.Any("error", err),
+			)
+			s.recordProtocolError(peerAddr, "header", err)
 			return
 		}
 
-		if header.MessageType == giop.LocateRequestMsg {
-			// Handle LocateRequest
-			bodyBuf := make([]byte, header.MessageSize)
-			if _, err := io.ReadFull(conn, bodyBuf); err != nil {
-				log.Printf("Error reading LocateRequest body: %v", err)
-				return
-			}
-
-			var order binary.ByteOrder
-			if header.Flags&0x01 == 1 {
-				order = binary.LittleEndian
-			} else {
-				order = binary.BigEndian
-			}
-			dec := cdr.NewDecoder(bodyBuf, order)
-			reqID, _ := dec.DecodeULong()
-
-			// Send LocateReply with OBJECT_HERE (1)
-			enc := cdr.NewEncoder(binary.LittleEndian)
-			enc.EncodeULong(reqID)
-			enc.EncodeULong(1) // OBJECT_HERE
-
-			hEnc := cdr.NewEncoder(binary.LittleEndian)
-			giop.WriteHeader(hEnc, &giop.Header{
-				Magic:       [4]byte{'G', 'I', 'O', 'P'},
-				Version:     header.Version,
-				Flags:       1,
-				MessageType: giop.LocateReplyMsg,
-				MessageSize: uint32(len(enc.Bytes())), //#nosec G115 -- encoder output is bounded
-			})
-
-			if _, err := conn.Write(append(hEnc.Bytes(), enc.Bytes()...)); err != nil {
-				log.Printf("Error writing LocateReply: %v", err)
-				return
-			}
-			continue // keep connection open
-		} else if header.MessageType != giop.RequestMsg {
-			log.Printf("Unsupported message type: %v", header.MessageType)
+		if header.MessageSize > s.cfg.maxMessageSize {
+			sizeErr := fmt.Errorf("GIOP message size %d exceeds limit %d", header.MessageSize, s.cfg.maxMessageSize)
+			s.cfg.logger.Warn("rejecting oversized GIOP message",
+				slog.String("peer", peerAddr),
+				slog.Uint64("message_size", uint64(header.MessageSize)),
+				slog.Uint64("limit", uint64(s.cfg.maxMessageSize)),
+			)
+			s.recordProtocolError(peerAddr, "size_limit", sizeErr)
 			return
 		}
 
-		// Read Request Body
 		bodyBuf := make([]byte, header.MessageSize)
-		_, err = io.ReadFull(conn, bodyBuf)
-		if err != nil {
-			log.Printf("Error reading request body: %v", err)
-			return
-		}
-
-		// Parse Request (GIOP 1.2)
-		var order binary.ByteOrder
-		if header.Flags&0x01 == 1 {
-			order = binary.LittleEndian
-		} else {
-			order = binary.BigEndian
-		}
-
-		dec := cdr.NewDecoder(bodyBuf, order)
-		reqID, err := dec.DecodeULong()
-		if err != nil {
-			log.Printf("Error decoding request ID: %v", err)
-			return
-		}
-		_, _ = dec.DecodeOctet() // Response flags
-		_, _ = dec.DecodeOctet() // Reserved
-		_, _ = dec.DecodeOctet() // Reserved
-		_, _ = dec.DecodeOctet() // Reserved
-		_, _ = dec.DecodeShort() // TargetAddress Disposition (0 = KeyAddr)
-
-		objKeyLen, err := dec.DecodeULong()
-		if err != nil {
-			log.Printf("Error decoding ObjectKey length: %v", err)
-			return
-		}
-
-		objKey := make([]byte, objKeyLen)
-		for i := uint32(0); i < objKeyLen; i++ {
-			b, _ := dec.DecodeOctet()
-			objKey[i] = b
-		}
-
-		operation, err := dec.DecodeString()
-		if err != nil {
-			log.Printf("Error decoding operation: %v", err)
-			return
-		}
-
-		ctxCount, _ := dec.DecodeULong()
-		for i := uint32(0); i < ctxCount; i++ {
-			_, _ = dec.DecodeULong() // Context ID
-			ctxLen, _ := dec.DecodeULong()
-			for j := uint32(0); j < ctxLen; j++ {
-				_, _ = dec.DecodeOctet()
-			}
-		}
-
-		// Read padding for 8-byte alignment (simplified logic)
-		// For proper GIOP 1.2, alignment is absolute.
-		// Actually, `handler` might need to unmarshal the payload itself.
-		reqPayload := dec.Rest()
-
-		// Invoke the user handler
-		replyPayload, handlerErr := handler(objKey, operation, reqPayload)
-
-		// Create Reply Message
-		enc := cdr.NewEncoder(binary.LittleEndian) // Encode reply in Little Endian
-
-		// Encode Reply ID (must match Request ID)
-		enc.EncodeULong(reqID)
-
-		if handlerErr != nil {
-			// ReplyStatus: SYSTEM_EXCEPTION = 2 (simplified)
-			enc.EncodeULong(2)
-			enc.EncodeULong(0) // 0 Service Contexts
-			// Encode exception info... skipping for now, just encode a generic string
-			enc.EncodeString(handlerErr.Error())
-		} else {
-			// ReplyStatus: NO_EXCEPTION = 0
-			enc.EncodeULong(0)
-			enc.EncodeULong(0) // 0 Service Contexts
-
-			// Append reply payload (need alignment in proper implementation)
-			currentLen := len(enc.Bytes())
-			absPos := currentLen + 12
-			padding := (8 - (absPos % 8)) % 8
-			for i := 0; i < padding; i++ {
-				enc.EncodeOctet(0)
-			}
-			// Let's use internal buffer for payload
-			b := enc.Bytes()
-			b = append(b, replyPayload...)
-
-			// Build Header
-			hEnc := cdr.NewEncoder(binary.LittleEndian)
-			giop.WriteHeader(hEnc, &giop.Header{
-				Magic:       [4]byte{'G', 'I', 'O', 'P'},
-				Version:     giop.Version{Major: 1, Minor: 2},
-				Flags:       1,
-				MessageType: giop.ReplyMsg,
-				MessageSize: uint32(len(b)), //#nosec G115 -- reply payload is bounded
-			})
-
-			replyMsg := append(hEnc.Bytes(), b...)
-
-			// Send reply
-			if _, err := conn.Write(replyMsg); err != nil {
-				log.Printf("Error writing reply: %v", err)
+		if header.MessageSize > 0 {
+			if err := s.readFullWithTimeout(conn, bodyBuf); err != nil {
+				s.cfg.logger.Error("failed to read GIOP body",
+					slog.String("peer", peerAddr),
+					slog.Any("error", err),
+				)
+				s.recordProtocolError(peerAddr, "read_body", err)
 				return
 			}
+		}
+
+		switch header.MessageType {
+		case giop.CloseConnection:
+			return
+		case giop.CancelRequestMsg:
+			continue
+		case giop.LocateRequestMsg:
+			if err := s.handleLocateRequest(conn, header, bodyBuf); err != nil {
+				s.cfg.logger.Error("failed to handle LocateRequest",
+					slog.String("peer", peerAddr),
+					slog.Any("error", err),
+				)
+				return
+			}
+			continue
+		case giop.RequestMsg:
+			if !s.handleRequest(conn, peerAddr, header, bodyBuf, handler) {
+				return
+			}
+		default:
+			s.cfg.logger.Warn("unsupported GIOP message type",
+				slog.String("peer", peerAddr),
+				slog.Uint64("message_type", uint64(header.MessageType)),
+			)
+			return
 		}
 	}
+}
+
+func (s *Server) handleLocateRequest(conn net.Conn, header *giop.Header, bodyBuf []byte) error {
+	dec := cdr.NewDecoder(bodyBuf, header.ByteOrder())
+	dec.SetBaseOffset(giop.HeaderSize)
+	reqID, err := dec.DecodeULong()
+	if err != nil {
+		return err
+	}
+
+	status := giop.ObjectHere
+	if s.cfg.locator != nil {
+		var objKey []byte
+		if header.Version.Major == 1 && header.Version.Minor >= 2 {
+			disp, dErr := dec.DecodeShort()
+			if dErr == nil && disp == giop.KeyAddr {
+				if keyLen, kErr := dec.DecodeULong(); kErr == nil {
+					objKey, _ = dec.ReadBytes(keyLen)
+				}
+			}
+		} else {
+			if keyLen, kErr := dec.DecodeULong(); kErr == nil {
+				objKey, _ = dec.ReadBytes(keyLen)
+			}
+		}
+		if !s.cfg.locator(objKey) {
+			status = giop.UnknownObject
+		}
+	}
+
+	replyMsg := giop.EncodeLocateReply(header.Version, reqID, status)
+	return s.writeWithTimeout(conn, replyMsg)
+}
+
+func (s *Server) handleRequest(conn net.Conn, peerAddr string, header *giop.Header, bodyBuf []byte, handler Handler) bool {
+	start := time.Now()
+	reqHeader, reqPayload, err := giop.DecodeRequestHeader(bodyBuf, header.ByteOrder())
+	if err != nil {
+		s.cfg.logger.Warn("failed to decode GIOP RequestHeader",
+			slog.String("peer", peerAddr),
+			slog.Any("error", err),
+		)
+		s.recordProtocolError(peerAddr, "decode", err)
+		return false
+	}
+
+	info := RequestInfo{
+		ObjectKey: string(reqHeader.TargetAddress),
+		Operation: reqHeader.Operation,
+		PeerAddr:  peerAddr,
+		RequestID: reqHeader.RequestID,
+		ReqBytes:  giop.HeaderSize + len(bodyBuf),
+	}
+
+	ctx := context.Background()
+	if s.cfg.observer != nil {
+		ctx = s.cfg.observer.OnRequestStart(ctx, info)
+	}
+
+	var (
+		replyPayload []byte
+		handlerErr   error
+	)
+
+	// Handle standard CORBA::Object pseudo-operation _non_existent automatically.
+	if reqHeader.Operation == "_non_existent" {
+		enc := cdr.NewEncoder(binary.LittleEndian)
+		enc.EncodeBoolean(false)
+		replyPayload = enc.Bytes()
+	} else {
+		replyPayload, handlerErr = handler(reqHeader.TargetAddress, reqHeader.Operation, reqPayload)
+	}
+
+	// One-way request (ResponseFlags == 0): do not send a reply.
+	if reqHeader.ResponseFlags == 0 {
+		if s.cfg.observer != nil {
+			s.cfg.observer.OnRequestEnd(ctx, info, ReplyInfo{
+				ReplyStatus: giop.NoException,
+				Duration:    time.Since(start),
+				Err:         handlerErr,
+			})
+		}
+		return true
+	}
+
+	var (
+		replyMsg    []byte
+		replyStatus giop.ReplyStatus
+		errReason   string
+	)
+	if handlerErr != nil {
+		replyStatus = giop.SystemExceptionCode
+		errReason = "handler"
+		var sysErr *giop.SystemException
+		if !errors.As(handlerErr, &sysErr) {
+			sysErr = &giop.SystemException{
+				ExceptionID:      "IDL:omg.org/CORBA/UNKNOWN:1.0",
+				MinorCode:        0,
+				CompletionStatus: giop.CompletedMaybe,
+			}
+		}
+		replyMsg = giop.EncodeSystemExceptionReply(reqHeader.RequestID, sysErr)
+	} else {
+		replyStatus = giop.NoException
+		replyMsg = giop.EncodeReply(reqHeader.RequestID, giop.NoException, replyPayload)
+	}
+
+	writeErr := s.writeWithTimeout(conn, replyMsg)
+	if writeErr != nil {
+		s.cfg.logger.ErrorContext(ctx, "failed to write GIOP reply",
+			slog.String("peer", peerAddr),
+			slog.String("operation", reqHeader.Operation),
+			slog.Any("error", writeErr),
+		)
+		if s.cfg.observer != nil {
+			s.cfg.observer.OnRequestEnd(ctx, info, ReplyInfo{
+				ReplyStatus: replyStatus,
+				ReplyBytes:  len(replyMsg),
+				Duration:    time.Since(start),
+				Err:         writeErr,
+				ErrorReason: "write",
+			})
+		}
+		return false
+	}
+
+	if s.cfg.observer != nil {
+		s.cfg.observer.OnRequestEnd(ctx, info, ReplyInfo{
+			ReplyStatus: replyStatus,
+			ReplyBytes:  len(replyMsg),
+			Duration:    time.Since(start),
+			Err:         handlerErr,
+			ErrorReason: errReason,
+		})
+	}
+	return true
+}
+
+func (s *Server) recordProtocolError(peerAddr, reason string, err error) {
+	if s.cfg.observer == nil {
+		return
+	}
+	info := RequestInfo{PeerAddr: peerAddr}
+	ctx := s.cfg.observer.OnRequestStart(context.Background(), info)
+	s.cfg.observer.OnRequestEnd(ctx, info, ReplyInfo{
+		ReplyStatus: giop.SystemExceptionCode,
+		Err:         err,
+		ErrorReason: reason,
+	})
 }

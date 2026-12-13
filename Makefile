@@ -6,7 +6,7 @@ default: all $(DEFAULT_GOALS)
 tools: dev-tools
 
 
-.PHONY: all build clean idlc generate services run-naming run-event install
+.PHONY: all build clean idlc generate services run-naming run-event install fuzz test-coverage e2e e2e-omniorb interop
 
 IDLC_BIN = bin/idlc
 NAMING_BIN = bin/naming-service
@@ -25,6 +25,7 @@ generate: idlc
 	@echo "Generating Go code from IDL..."
 	@cd services/naming && ../../$(IDLC_BIN) -pkg naming CosNaming.idl
 	@cd services/event && ../../$(IDLC_BIN) -pkg event CosEvent.idl
+	@./$(IDLC_BIN) -pkg interopgen -out interop/omniorb/gen interop/omniorb/interop.idl
 
 services:
 	@echo "Building CORBA services..."
@@ -45,6 +46,36 @@ run-naming:
 run-event:
 	@echo "Starting Event Service..."
 	go run cmd/event-service/main.go
+
+test-coverage:
+	@echo "Running tests with coverage..."
+	$(GO) test -race -coverprofile=coverage.out -covermode=atomic ./...
+	$(GO) tool cover -func=coverage.out
+
+fuzz:
+	@echo "Running fuzz smoke tests..."
+	$(GO) test -fuzz=FuzzCDRDecoder -fuzztime=3s ./orb/cdr
+	$(GO) test -fuzz=FuzzGIOPDecode -fuzztime=3s ./orb/giop
+	$(GO) test -fuzz=FuzzParseIOR -fuzztime=3s ./orb/iop
+	$(GO) test -fuzz=FuzzParseIDL -fuzztime=3s ./idlc
+
+e2e:
+	@echo "Running NamingService & EventService E2E tests..."
+	$(GO) test -race -v ./e2e/...
+
+e2e-omniorb:
+	@echo "Running omniORB Docker E2E test..."
+	$(GO) test -tags=omniorb_e2e -v ./e2e/...
+
+interop: idlc
+	@echo "Building Linux interop binaries and running omniORB Docker suite..."
+	mkdir -p bin/interop
+	CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -o bin/interop/go_server ./interop/omniorb/go_server
+	CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -o bin/interop/go_client ./interop/omniorb/go_client
+	CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -o bin/interop/naming-service ./cmd/naming-service
+	CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -o bin/interop/event-service ./cmd/event-service
+	docker build -f interop/omniorb/Dockerfile -t corba-go-omniorb-interop .
+	docker run --rm corba-go-omniorb-interop
 
 install: build
 	@echo "Installing binaries to $${GOPATH:-$$HOME/go}/bin..."

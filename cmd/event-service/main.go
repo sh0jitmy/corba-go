@@ -15,50 +15,57 @@
 package main
 
 import (
-	"fmt"
-	"log"
+	"context"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
 
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/sh0jitmy/corba-go/internal/servicehost"
 	"github.com/sh0jitmy/corba-go/orb/iiop"
+	"github.com/sh0jitmy/corba-go/orb/telemetry"
 	"github.com/sh0jitmy/corba-go/services/event"
 )
 
-func main() {
-	server, err := iiop.NewServer(2810)
-	if err != nil {
-		log.Fatalf("Failed to start event server: %v", err)
-	}
+func run(logger *slog.Logger) error {
+	cfg := servicehost.ParseFlags(
+		"corba-event-service",
+		2810,
+		"127.0.0.1:9091",
+		"IDL:omg.org/CosEventChannelAdmin/EventChannel:1.0",
+		event.EventChannelKey,
+	)
+	cfg.Logger = logger
 
-	impl := event.NewEventChannelImpl()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	// Create skeleton handlers for each interface the impl satisfies
-	eventChannelHandler := event.CosEvent_EventChannel_Skeleton(impl)
-	consumerAdminHandler := event.CosEvent_ConsumerAdmin_Skeleton(impl)
-	supplierAdminHandler := event.CosEvent_SupplierAdmin_Skeleton(impl)
-	proxyPushConsumerHandler := event.CosEvent_ProxyPushConsumer_Skeleton(impl)
-	proxyPushSupplierHandler := event.CosEvent_ProxyPushSupplier_Skeleton(impl)
-
-	log.Println("EventService started on :2810")
-
-	err = server.Serve(func(objectKey []byte, operation string, reqPayload []byte) ([]byte, error) {
-		key := string(objectKey)
-		log.Printf("EventService: objectKey=%s operation=%s", key, operation)
-
-		switch key {
-		case "EventChannel":
-			return eventChannelHandler(objectKey, operation, reqPayload)
-		case "consumer_admin":
-			return consumerAdminHandler(objectKey, operation, reqPayload)
-		case "supplier_admin":
-			return supplierAdminHandler(objectKey, operation, reqPayload)
-		case "proxy_push_consumer":
-			return proxyPushConsumerHandler(objectKey, operation, reqPayload)
-		case "proxy_push_supplier":
-			return proxyPushSupplierHandler(objectKey, operation, reqPayload)
-		default:
-			return nil, fmt.Errorf("unknown object key: %s", key)
+	host, err := servicehost.Start(ctx, cfg, func(mp metric.MeterProvider, l *slog.Logger) (*iiop.Router, error) {
+		metrics, err := telemetry.NewEventMetrics(mp)
+		if err != nil {
+			return nil, err
 		}
+		impl := event.NewEventChannelImpl(
+			event.WithLogger(l),
+			event.WithMetrics(metrics),
+		)
+		return event.NewRouter(impl), nil
 	})
 	if err != nil {
-		log.Fatalf("Server error: %v", err)
+		return err
+	}
+
+	return host.Serve(ctx)
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	if err := run(logger); err != nil {
+		logger.Error("event-service exited with error", slog.Any("error", err))
+		os.Exit(1)
 	}
 }

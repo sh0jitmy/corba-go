@@ -15,6 +15,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -24,43 +25,39 @@ import (
 	"github.com/sh0jitmy/corba-go/idlc"
 )
 
-func main() {
+func run() error {
 	pkgName := flag.String("pkg", "", "Go package name for generated code (default: lowercase IDL module name)")
 	outDir := flag.String("out", ".", "Output directory for generated files")
 	flag.Parse()
 
 	if flag.NArg() < 1 {
-		fmt.Println("Usage: idlc [-pkg <pkgname>] [-out <dir>] <file.idl>")
-		os.Exit(1)
+		return errors.New("usage: idlc [-pkg <pkgname>] [-out <dir>] <file.idl>")
 	}
 
 	idlFile := filepath.Clean(flag.Arg(0))
 	data, err := os.ReadFile(idlFile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading file: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("read IDL file %s: %w", idlFile, err)
 	}
 
-	lexer := idlc.NewLexer(string(data))
-	parser := idlc.NewParser(lexer)
-
-	mod, err := parser.Parse()
+	mod, err := idlc.NewParser(idlc.NewLexer(string(data))).Parse()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error parsing IDL: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("parse IDL %s: %w", idlFile, err)
 	}
 
-	// Derive package name from module name if not specified
 	pkg := *pkgName
 	if pkg == "" {
 		pkg = strings.ToLower(mod.Name)
 	}
 
+	cleanOut := filepath.Clean(*outDir)
+	if err := os.MkdirAll(cleanOut, 0o750); err != nil {
+		return fmt.Errorf("create output directory %s: %w", cleanOut, err)
+	}
+
 	base := filepath.Base(idlFile)
 	name := strings.TrimSuffix(base, filepath.Ext(base))
-	cleanOut := filepath.Clean(*outDir)
 
-	// Generate and write each file
 	files := []struct {
 		suffix  string
 		content string
@@ -72,10 +69,17 @@ func main() {
 
 	for _, f := range files {
 		outFile := filepath.Clean(filepath.Join(cleanOut, name+f.suffix))
-		if err := os.WriteFile(outFile, []byte(f.content), 0600); err != nil {
-			fmt.Fprintf(os.Stderr, "Error writing %s: %v\n", outFile, err)
-			os.Exit(1)
+		if err := os.WriteFile(outFile, []byte(f.content), 0o600); err != nil {
+			return fmt.Errorf("write %s: %w", outFile, err)
 		}
 		fmt.Printf("Generated %s\n", outFile)
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
 	}
 }

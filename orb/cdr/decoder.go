@@ -45,6 +45,27 @@ func (d *Decoder) SetBaseOffset(offset int) {
 	d.baseOffset = offset
 }
 
+// Offset returns the current read offset within the buffer.
+func (d *Decoder) Offset() int {
+	return d.offset
+}
+
+// Remaining returns the number of unread bytes remaining in the buffer.
+func (d *Decoder) Remaining() int {
+	if d.offset >= len(d.buffer) {
+		return 0
+	}
+	return len(d.buffer) - d.offset
+}
+
+// Align advances the offset to meet the required boundary (e.g., 2, 4, 8).
+func (d *Decoder) Align(boundary int) error {
+	if boundary <= 1 {
+		return nil
+	}
+	return d.align(boundary)
+}
+
 // align advances the offset to meet the required boundary.
 func (d *Decoder) align(boundary int) error {
 	absOffset := d.offset + d.baseOffset
@@ -56,13 +77,24 @@ func (d *Decoder) align(boundary int) error {
 	return nil
 }
 
+// ReadBytes reads exactly n raw octets from the buffer, verifying bounds before allocating.
+func (d *Decoder) ReadBytes(n uint32) ([]byte, error) {
+	if uint64(n) > uint64(d.Remaining()) { //#nosec G115 -- Remaining is always non-negative
+		return nil, errors.New("cdr decoder: out of bounds")
+	}
+	out := make([]byte, n)
+	copy(out, d.buffer[d.offset:d.offset+int(n)])
+	d.offset += int(n)
+	return out, nil
+}
+
 // DecodeOctet decodes a single byte (uint8).
 func (d *Decoder) DecodeOctet() (uint8, error) {
 	if d.offset+1 > len(d.buffer) {
 		return 0, errors.New("cdr decoder: out of bounds")
 	}
 	v := d.buffer[d.offset]
-	d.offset += 1
+	d.offset++
 	return v, nil
 }
 
@@ -181,12 +213,12 @@ func (d *Decoder) DecodeString() (string, error) {
 		return "", nil // should at least have null terminator, but handle gracefully
 	}
 
-	if uint32(d.offset)+length > uint32(len(d.buffer)) { //#nosec G115 -- offset and buffer length are always non-negative
+	if uint64(length) > uint64(d.Remaining()) { //#nosec G115 -- Remaining is always non-negative
 		return "", errors.New("cdr decoder: out of bounds for string")
 	}
 
 	// length includes the null terminator
-	strData := d.buffer[d.offset : uint32(d.offset)+length-1] //#nosec G115 -- offset is always non-negative
+	strData := d.buffer[d.offset : d.offset+int(length)-1]
 	d.offset += int(length)
 
 	return string(strData), nil

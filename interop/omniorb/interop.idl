@@ -1,0 +1,27 @@
+// Interoperability test IDL shared between corba-go (idlc) and omniORB (omniidl)
+module Interop {
+    enum Status {
+        OK,
+        WARN,
+        ERR
+    };
+
+    struct Record {
+        long id;
+        double score;
+        string name;
+        Status status;
+    };
+
+    typedef sequence<long> LongSeq;
+
+    interface Service {
+        long Add(in long a, in long b);
+        long long Add64(in long long a, in long long b);
+        double Multiply(in double x, in double y);
+        string Echo(in string msg);
+        Record EchoRecord(in Record rec);
+        LongSeq ReverseSeq(in LongSeq nums);
+        void TriggerError(in string reason);
+    };
+};

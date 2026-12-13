@@ -1,0 +1,69 @@
+# Alerting rules for corba-go OpenTelemetry metrics
+# Compatible with Prometheus / VictoriaMetrics / Grafana Mimir Alerting
+groups:
+  - name: corba-go-iiop-alerts
+    interval: 30s
+    rules:
+      - alert: CorbaIIOPHighErrorRate
+        expr: |
+          (
+            sum(rate(corba_iiop_errors_total{role="server"}[5m])) by (service_name)
+            /
+            clamp_min(sum(rate(corba_iiop_requests_total{role="server"}[5m])) by (service_name), 1e-6)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High CORBA IIOP error rate on {{ $labels.service_name }}"
+          description: "Server IIOP error rate exceeded 5% over the last 5 minutes."
+
+      - alert: CorbaIIOPHighP99Latency
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum(rate(corba_iiop_request_duration_seconds_bucket{role="server"}[5m])) by (le, service_name, operation)
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CORBA IIOP P99 latency ({{ $labels.operation }})"
+          description: "P99 IIOP request latency exceeded 500ms for operation {{ $labels.operation }}."
+
+      - alert: CorbaIIOPOversizedOrMalformedMessages
+        expr: |
+          sum(rate(corba_iiop_errors_total{reason=~"size_limit|header|decode"}[5m])) by (service_name, reason) > 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Abnormal GIOP protocol errors ({{ $labels.reason }})"
+          description: "Repeated GIOP {{ $labels.reason }} errors detected; check client compatibility or malformed traffic."
+
+      - alert: CorbaIIOPActiveConnectionsHigh
+        expr: corba_iiop_connections_active{role="server"} > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High number of active IIOP connections"
+          description: "Active IIOP connections exceeded 500 on {{ $labels.service_name }}."
+
+      - alert: CorbaEventDeliveryFailures
+        expr: sum(rate(corba_event_delivery_failures_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CosEvent delivery failures detected"
+          description: "EventChannel failed to deliver events to one or more consumers."
+
+      - alert: CorbaServiceDown
+        expr: up{job=~"corba-.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CORBA service target {{ $labels.instance }} is down"
+          description: "Prometheus scrape failed for {{ $labels.job }} ({{ $labels.instance }})."

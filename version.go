@@ -15,3 +15,6 @@
 package corbago
 
 const Version = "0.0.1"
+
+// Revision is set at build time via ldflags.
+var Revision = "dev"

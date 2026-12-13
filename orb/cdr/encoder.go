@@ -48,13 +48,25 @@ func (e *Encoder) Bytes() []byte {
 	return e.buffer
 }
 
-// align padding to a given boundary (e.g., 2, 4, 8)
+// Align pads the buffer with zero octets to the given byte boundary (e.g., 2, 4, 8).
+func (e *Encoder) Align(boundary int) {
+	if boundary <= 1 {
+		return
+	}
+	e.align(boundary)
+}
+
 func (e *Encoder) align(boundary int) {
 	absOffset := len(e.buffer) + e.baseOffset
 	padding := (boundary - (absOffset % boundary)) % boundary
-	for i := 0; i < padding; i++ {
+	for range padding {
 		e.buffer = append(e.buffer, 0)
 	}
+}
+
+// WriteBytes appends raw bytes without alignment or length prefix.
+func (e *Encoder) WriteBytes(b []byte) {
+	e.buffer = append(e.buffer, b...)
 }
 
 // EncodeOctet encodes a single byte (uint8). No alignment required.
@@ -64,50 +76,53 @@ func (e *Encoder) EncodeOctet(v uint8) {
 
 // EncodeShort encodes a 16-bit integer (int16). Aligned to 2 bytes.
 func (e *Encoder) EncodeShort(v int16) {
-	e.align(2)
-	b := make([]byte, 2)
-	e.order.PutUint16(b, uint16(v)) //#nosec G115 -- CDR protocol: int16 to uint16 is intentional
-	e.buffer = append(e.buffer, b...)
+	e.EncodeUShort(uint16(v)) //#nosec G115 -- CDR protocol: int16 to uint16 is intentional
 }
 
 // EncodeUShort encodes an unsigned 16-bit integer (uint16). Aligned to 2 bytes.
 func (e *Encoder) EncodeUShort(v uint16) {
 	e.align(2)
-	b := make([]byte, 2)
-	e.order.PutUint16(b, v)
-	e.buffer = append(e.buffer, b...)
+	if appender, ok := e.order.(binary.AppendByteOrder); ok {
+		e.buffer = appender.AppendUint16(e.buffer, v)
+		return
+	}
+	var b [2]byte
+	e.order.PutUint16(b[:], v)
+	e.buffer = append(e.buffer, b[:]...)
 }
 
 // EncodeLong encodes a 32-bit integer (int32). Aligned to 4 bytes.
 func (e *Encoder) EncodeLong(v int32) {
-	e.align(4)
-	b := make([]byte, 4)
-	e.order.PutUint32(b, uint32(v)) //#nosec G115 -- CDR protocol: int32 to uint32 is intentional
-	e.buffer = append(e.buffer, b...)
+	e.EncodeULong(uint32(v)) //#nosec G115 -- CDR protocol: int32 to uint32 is intentional
 }
 
 // EncodeULong encodes an unsigned 32-bit integer (uint32). Aligned to 4 bytes.
 func (e *Encoder) EncodeULong(v uint32) {
 	e.align(4)
-	b := make([]byte, 4)
-	e.order.PutUint32(b, v)
-	e.buffer = append(e.buffer, b...)
+	if appender, ok := e.order.(binary.AppendByteOrder); ok {
+		e.buffer = appender.AppendUint32(e.buffer, v)
+		return
+	}
+	var b [4]byte
+	e.order.PutUint32(b[:], v)
+	e.buffer = append(e.buffer, b[:]...)
 }
 
 // EncodeLongLong encodes a 64-bit integer (int64). Aligned to 8 bytes.
 func (e *Encoder) EncodeLongLong(v int64) {
-	e.align(8)
-	b := make([]byte, 8)
-	e.order.PutUint64(b, uint64(v)) //#nosec G115 -- CDR protocol: int64 to uint64 is intentional
-	e.buffer = append(e.buffer, b...)
+	e.EncodeULongLong(uint64(v)) //#nosec G115 -- CDR protocol: int64 to uint64 is intentional
 }
 
 // EncodeULongLong encodes an unsigned 64-bit integer (uint64). Aligned to 8 bytes.
 func (e *Encoder) EncodeULongLong(v uint64) {
 	e.align(8)
-	b := make([]byte, 8)
-	e.order.PutUint64(b, v)
-	e.buffer = append(e.buffer, b...)
+	if appender, ok := e.order.(binary.AppendByteOrder); ok {
+		e.buffer = appender.AppendUint64(e.buffer, v)
+		return
+	}
+	var b [8]byte
+	e.order.PutUint64(b[:], v)
+	e.buffer = append(e.buffer, b[:]...)
 }
 
 // EncodeFloat encodes a 32-bit float. Aligned to 4 bytes.
@@ -133,10 +148,8 @@ func (e *Encoder) EncodeBoolean(v bool) {
 // A string is encoded as an unsigned long indicating its length (including the null terminator),
 // followed by the string characters and a null terminator.
 func (e *Encoder) EncodeString(v string) {
-	// Length includes the null terminator
 	length := uint32(len(v) + 1) //#nosec G115 -- string length will not exceed uint32 max
 	e.EncodeULong(length)
-
-	e.buffer = append(e.buffer, []byte(v)...)
-	e.buffer = append(e.buffer, 0) // null terminator
+	e.buffer = append(e.buffer, v...)
+	e.buffer = append(e.buffer, 0)
 }

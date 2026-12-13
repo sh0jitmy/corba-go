@@ -19,18 +19,18 @@ jobs:
           go-version-file: 'go.mod'
 
       - name: Setup tools
-        run: | 
+        run: |
           make tools
 
       - name: make lint-go
-        run:  |
+        run: |
           # Explicitly set GOROOT to avoid golangci-lint/issues/3107
           GOROOT=$(go env GOROOT)
           export GOROOT
           make lint-go
 
       - name: make vulncheck
-        run:  |
+        run: |
           make vulncheck
 
   test:
@@ -48,10 +48,16 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
-      - name: Setup tools
-        run: | 
-          make tools
-
-      - name: make test
+      - name: Run unit tests with race & coverage
         run: |
-          make test
+          go test -race -coverprofile=coverage.out -covermode=atomic ./...
+          {
+            echo "## Go Test Coverage"
+            echo '```'
+            go tool cover -func=coverage.out | tail -n 20
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run fuzz smoke tests
+        run: |
+          make fuzz
