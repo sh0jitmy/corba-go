@@ -39,8 +39,8 @@ echo "corba-go IOR: $GO_IOR"
 echo "=== 2. Validating corba-go IOR with omniORB catior ==="
 catior "$GO_IOR"
 
-echo "=== 3. Running omniORB Python3 Client -> corba-go Server ==="
-python3 /app/py_client.py "$GO_IOR"
+echo "=== 3. Running omniORB C++ Client -> corba-go Server ==="
+/app/cpp_client "$GO_IOR"
 
 echo "=== 4. Verifying OpenTelemetry Prometheus /metrics on corba-go Server ==="
 METRICS="$(curl -fsS --noproxy '*' http://127.0.0.1:19090/metrics)"
@@ -50,15 +50,15 @@ echo "$METRICS" | grep -q "corba_iiop_errors"
 curl -fsS --noproxy '*' http://127.0.0.1:19090/healthz | grep -q '"status":"ok"'
 echo "PASS: OpenTelemetry /metrics and /healthz verified"
 
-echo "=== 5. Starting omniORB Python3 Server ==="
-python3 /app/py_server.py --ior-file "$TMPDIR/py_server.ior" &
+echo "=== 5. Starting omniORB C++ Server ==="
+/app/cpp_server --ior-file "$TMPDIR/cpp_server.ior" -ORBendPoint giop:tcp:127.0.0.1:0 &
 PIDS+=($!)
-wait_for_file "$TMPDIR/py_server.ior"
-PY_IOR="$(cat "$TMPDIR/py_server.ior")"
-echo "omniORB IOR: $PY_IOR"
+wait_for_file "$TMPDIR/cpp_server.ior"
+CPP_IOR="$(cat "$TMPDIR/cpp_server.ior")"
+echo "omniORB IOR: $CPP_IOR"
 
-echo "=== 6. Running corba-go Client -> omniORB Python3 Server ==="
-/app/bin/go_client -ior "$PY_IOR"
+echo "=== 6. Running corba-go Client -> omniORB C++ Server ==="
+/app/bin/go_client -ior "$CPP_IOR"
 
 echo "=== 7. Verifying omniORB connectivity with corba-go naming-service & event-service ==="
 /app/bin/naming-service \
@@ -84,7 +84,7 @@ EVENT_IOR="$(cat "$TMPDIR/event.ior")"
 
 catior "$NAMING_IOR"
 catior "$EVENT_IOR"
-python3 /app/py_services_check.py --naming-ior "$NAMING_IOR" --event-ior "$EVENT_IOR"
+/app/cpp_services_check --naming-ior "$NAMING_IOR" --event-ior "$EVENT_IOR"
 
 curl -fsS --noproxy '*' http://127.0.0.1:19091/healthz | grep -q '"status":"ok"'
 curl -fsS --noproxy '*' http://127.0.0.1:19091/metrics | grep -q "corba_iiop_requests"

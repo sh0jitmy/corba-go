@@ -4,22 +4,25 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    python3 \
-    python3-omniorb \
+    g++ \
     omniorb \
     omniorb-nameserver \
     omniidl \
-    omniidl-python3 \
+    libomniorb4-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY interop/omniorb/interop.idl /app/interop.idl
-COPY interop/omniorb/py_client.py /app/py_client.py
-COPY interop/omniorb/py_server.py /app/py_server.py
-COPY interop/omniorb/py_services_check.py /app/py_services_check.py
+COPY interop/omniorb/cpp_client.cc /app/cpp_client.cc
+COPY interop/omniorb/cpp_server.cc /app/cpp_server.cc
+COPY interop/omniorb/cpp_services_check.cc /app/cpp_services_check.cc
 COPY interop/omniorb/run_interop.sh /app/run_interop.sh
 COPY bin/interop/ /app/bin/
 
-RUN omniidl -bpython /app/interop.idl && chmod +x /app/run_interop.sh
+RUN omniidl -bcxx /app/interop.idl \
+    && g++ -O2 -Wall -Wextra /app/cpp_client.cc /app/interopSK.cc -o /app/cpp_client -lomniORB4 -lomnithread \
+    && g++ -O2 -Wall -Wextra /app/cpp_server.cc /app/interopSK.cc -o /app/cpp_server -lomniORB4 -lomnithread \
+    && g++ -O2 -Wall -Wextra /app/cpp_services_check.cc -o /app/cpp_services_check -lomniORB4 -lomnithread \
+    && chmod +x /app/run_interop.sh
 
 ENTRYPOINT ["/app/run_interop.sh"]
