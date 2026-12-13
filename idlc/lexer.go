@@ -15,7 +15,6 @@
 package idlc
 
 import (
-	"fmt"
 	"unicode"
 )
 
@@ -23,7 +22,9 @@ type TokenType int
 
 const (
 	TokenEOF TokenType = iota
+	TokenIllegal
 	TokenIdent
+	TokenNumber
 	TokenModule
 	TokenStruct
 	TokenTypedef
@@ -69,7 +70,7 @@ func NewLexer(input string) *Lexer {
 }
 
 func (l *Lexer) NextToken() Token {
-	l.skipWhitespace()
+	l.skipWhitespaceAndComments()
 
 	if l.pos >= len(l.input) {
 		return Token{Type: TokenEOF, Value: ""}
@@ -105,6 +106,17 @@ func (l *Lexer) NextToken() Token {
 	case ':':
 		l.pos++
 		return Token{Type: TokenColon, Value: ":"}
+	}
+
+	if unicode.IsDigit(rune(ch)) || (ch == '-' && l.pos+1 < len(l.input) && unicode.IsDigit(rune(l.input[l.pos+1]))) {
+		start := l.pos
+		if ch == '-' {
+			l.pos++
+		}
+		for l.pos < len(l.input) && unicode.IsDigit(rune(l.input[l.pos])) {
+			l.pos++
+		}
+		return Token{Type: TokenNumber, Value: l.input[start:l.pos]}
 	}
 
 	if unicode.IsLetter(rune(ch)) || ch == '_' {
@@ -158,17 +170,38 @@ func (l *Lexer) NextToken() Token {
 		return Token{Type: TokenIdent, Value: val}
 	}
 
-	// For simplicity, failing on unexpected characters
-	panic(fmt.Sprintf("Unexpected character: %c", ch))
+	l.pos++
+	return Token{Type: TokenIllegal, Value: string(ch)}
 }
 
-func (l *Lexer) skipWhitespace() {
+func (l *Lexer) skipWhitespaceAndComments() {
 	for l.pos < len(l.input) {
 		ch := l.input[l.pos]
 		if unicode.IsSpace(rune(ch)) {
 			l.pos++
-		} else {
-			break
+			continue
 		}
+		// Single-line comment // ...
+		if ch == '/' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '/' {
+			l.pos += 2
+			for l.pos < len(l.input) && l.input[l.pos] != '\n' {
+				l.pos++
+			}
+			continue
+		}
+		// Multi-line comment /* ... */
+		if ch == '/' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '*' {
+			l.pos += 2
+			for l.pos+1 < len(l.input) && (l.input[l.pos] != '*' || l.input[l.pos+1] != '/') {
+				l.pos++
+			}
+			if l.pos+1 < len(l.input) {
+				l.pos += 2
+			} else {
+				l.pos = len(l.input)
+			}
+			continue
+		}
+		break
 	}
 }

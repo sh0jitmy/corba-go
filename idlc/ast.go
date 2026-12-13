@@ -16,7 +16,7 @@ package idlc
 
 // AST Nodes for simplified IDL
 
-type ASTNode interface{}
+type ASTNode any
 
 type ModuleNode struct {
 	Name       string

@@ -6,7 +6,7 @@ builds:
       - CGO_ENABLED=0
     ldflags:
       - -s -w
-      - -X github.com/sacloud/go-template/version.Revision={{.ShortCommit}}
+      - -X github.com/sh0jitmy/corba-go.Revision={{.ShortCommit}}
     goos:
       - windows
       - linux

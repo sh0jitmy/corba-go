@@ -15,30 +15,57 @@
 package main
 
 import (
-	"log"
+	"context"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
 
+	"go.opentelemetry.io/otel/metric"
+
+	"github.com/sh0jitmy/corba-go/internal/servicehost"
 	"github.com/sh0jitmy/corba-go/orb/iiop"
+	"github.com/sh0jitmy/corba-go/orb/telemetry"
 	"github.com/sh0jitmy/corba-go/services/naming"
 )
 
-func main() {
-	server, err := iiop.NewServer(2809)
-	if err != nil {
-		log.Fatalf("Failed to start naming server: %v", err)
-	}
+func run(logger *slog.Logger) error {
+	cfg := servicehost.ParseFlags(
+		"corba-naming-service",
+		2809,
+		"127.0.0.1:9090",
+		"IDL:omg.org/CosNaming/NamingContext:1.0",
+		naming.DefaultObjectKey,
+	)
+	cfg.Logger = logger
 
-	impl := naming.NewNamingContextImpl()
-	handler := naming.CosNaming_NamingContext_Skeleton(impl)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	log.Println("NamingService started on :2809 with ObjectKey 'NameService'")
-
-	err = server.Serve(func(objectKey []byte, operation string, reqPayload []byte) ([]byte, error) {
-		if string(objectKey) != "NameService" {
-			return nil, nil // Ignored or throw NO_IMPLEMENT
+	host, err := servicehost.Start(ctx, cfg, func(mp metric.MeterProvider, l *slog.Logger) (*iiop.Router, error) {
+		metrics, err := telemetry.NewNamingMetrics(mp)
+		if err != nil {
+			return nil, err
 		}
-		return handler(objectKey, operation, reqPayload)
+		impl := naming.NewNamingContextImpl(
+			naming.WithLogger(l),
+			naming.WithMetrics(metrics),
+		)
+		return naming.NewRouter(impl), nil
 	})
 	if err != nil {
-		log.Fatalf("Server error: %v", err)
+		return err
+	}
+
+	return host.Serve(ctx)
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	if err := run(logger); err != nil {
+		logger.Error("naming-service exited with error", slog.Any("error", err))
+		os.Exit(1)
 	}
 }

@@ -285,7 +285,29 @@ func (p *Parser) parseOperation() (*OperationNode, error) {
 
 func (p *Parser) parseType() (string, error) {
 	switch p.cur.Type {
-	case TokenIdent, TokenAny, TokenOctet, TokenObject, TokenVoid:
+	case TokenIdent:
+		t := p.cur.Value
+		p.advance()
+		if t == "unsigned" && p.cur.Type == TokenIdent {
+			switch p.cur.Value {
+			case "short":
+				p.advance()
+				return "ushort", nil
+			case "long":
+				p.advance()
+				if p.cur.Type == TokenIdent && p.cur.Value == "long" {
+					p.advance()
+					return "ulonglong", nil
+				}
+				return "ulong", nil
+			}
+		}
+		if t == "long" && p.cur.Type == TokenIdent && p.cur.Value == "long" {
+			p.advance()
+			return "longlong", nil
+		}
+		return t, nil
+	case TokenAny, TokenOctet, TokenObject, TokenVoid:
 		t := p.cur.Value
 		p.advance()
 		return t, nil

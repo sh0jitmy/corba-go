@@ -50,6 +50,8 @@ type IIOPProfile struct {
 }
 
 // ParseIOR parses a stringified IOR (starting with "IOR:").
+// Per CORBA CDR encapsulation rules, alignment within the encapsulation is relative
+// to offset 0 (the leading byte-order flag octet).
 func ParseIOR(iorStr string) (*IOR, error) {
 	if !strings.HasPrefix(iorStr, "IOR:") {
 		return nil, errors.New("invalid IOR prefix")
@@ -58,61 +60,56 @@ func ParseIOR(iorStr string) (*IOR, error) {
 	hexData := iorStr[4:]
 	data, err := hex.DecodeString(hexData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode IOR hex: %v", err)
+		return nil, fmt.Errorf("failed to decode IOR hex: %w", err)
 	}
-
-	// Assuming BigEndian for the IOR string encoding by default, unless byte order mark is present.
-	// Actually, stringified IOR specifies endianness at the start of CDR encapsulation?
-	// Standard CDR encapsulation always starts with a byte order flag (0 = Big Endian, 1 = Little Endian).
 
 	if len(data) < 1 {
 		return nil, errors.New("ior data too short")
 	}
 
-	byteOrderFlag := data[0]
 	var order binary.ByteOrder
-	if byteOrderFlag == 0 {
+	if data[0] == 0 {
 		order = binary.BigEndian
 	} else {
 		order = binary.LittleEndian
 	}
 
-	// Note: The byte order flag might not be at the very start of the IOR structure itself,
-	// but IORs are typically marshaled as a CDR stream. Let's assume the stringified IOR is a standard CDR encoded IOR.
-	// The standard layout for an encoded IOR does NOT start with a byte order mark directly in the stringified form usually,
-	// it starts with the Byte Order of the encapsulation, so data[0] is the byte order.
-
-	dec := cdr.NewDecoder(data[1:], order) // skip byte order flag
+	// Keep the leading byte-order octet in the buffer so alignment is relative to offset 0.
+	dec := cdr.NewDecoder(data, order)
+	if _, err := dec.DecodeOctet(); err != nil {
+		return nil, fmt.Errorf("failed to decode byte order: %w", err)
+	}
 
 	typeID, err := dec.DecodeString()
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode TypeID: %v", err)
+		return nil, fmt.Errorf("failed to decode TypeID: %w", err)
 	}
 
 	profileCount, err := dec.DecodeULong()
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode profile count: %v", err)
+		return nil, fmt.Errorf("failed to decode profile count: %w", err)
 	}
 
-	var profiles []TaggedProfile
-	for i := uint32(0); i < profileCount; i++ {
+	// Guard against absurd counts from malformed inputs.
+	if uint64(profileCount) > uint64(dec.Remaining()/8+1) { //#nosec G115 -- Remaining is non-negative
+		return nil, fmt.Errorf("profile count %d exceeds remaining IOR data", profileCount)
+	}
+
+	profiles := make([]TaggedProfile, 0, profileCount)
+	for range profileCount {
 		tag, err := dec.DecodeULong()
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode profile tag: %v", err)
+			return nil, fmt.Errorf("failed to decode profile tag: %w", err)
 		}
 
 		length, err := dec.DecodeULong()
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode profile length: %v", err)
+			return nil, fmt.Errorf("failed to decode profile length: %w", err)
 		}
 
-		profileData := make([]byte, length)
-		for j := uint32(0); j < length; j++ {
-			b, err := dec.DecodeOctet()
-			if err != nil {
-				return nil, fmt.Errorf("failed to decode profile data byte: %v", err)
-			}
-			profileData[j] = b
+		profileData, err := dec.ReadBytes(length)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode profile data: %w", err)
 		}
 
 		profiles = append(profiles, TaggedProfile{
@@ -133,16 +130,18 @@ func ParseIIOPProfile(data []byte) (*IIOPProfile, error) {
 		return nil, errors.New("profile data too short")
 	}
 
-	// Profile data is an encapsulation. First byte is byte order.
-	byteOrderFlag := data[0]
+	// Profile data is a CDR encapsulation: byte 0 is the byte-order flag and alignment base.
 	var order binary.ByteOrder
-	if byteOrderFlag == 0 {
+	if data[0] == 0 {
 		order = binary.BigEndian
 	} else {
 		order = binary.LittleEndian
 	}
 
-	dec := cdr.NewDecoder(data[1:], order)
+	dec := cdr.NewDecoder(data, order)
+	if _, err := dec.DecodeOctet(); err != nil {
+		return nil, err
+	}
 
 	major, err := dec.DecodeOctet()
 	if err != nil {
@@ -169,13 +168,9 @@ func ParseIIOPProfile(data []byte) (*IIOPProfile, error) {
 		return nil, err
 	}
 
-	objKey := make([]byte, objKeyLen)
-	for i := uint32(0); i < objKeyLen; i++ {
-		b, err := dec.DecodeOctet()
-		if err != nil {
-			return nil, err
-		}
-		objKey[i] = b
+	objKey, err := dec.ReadBytes(objKeyLen)
+	if err != nil {
+		return nil, err
 	}
 
 	return &IIOPProfile{
@@ -199,21 +194,20 @@ func NewIIOPProfile(host string, port uint16, objectKey []byte) *IIOPProfile {
 }
 
 // Encode serializes the IIOP profile into a CDR encapsulation byte slice
-// (including the leading byte-order flag).
+// (including the leading byte-order flag at offset 0 for proper CDR alignment).
 func (p *IIOPProfile) Encode() []byte {
 	enc := cdr.NewEncoder(binary.LittleEndian)
+	enc.EncodeOctet(1) // CDR encapsulation byte-order flag (1 = LittleEndian)
 	enc.EncodeOctet(p.VersionMajor)
 	enc.EncodeOctet(p.VersionMinor)
 	enc.EncodeString(p.Host)
 	enc.EncodeUShort(p.Port)
 	enc.EncodeULong(uint32(len(p.ObjectKey))) //#nosec G115 -- object key length is always small
-	for _, b := range p.ObjectKey {
-		enc.EncodeOctet(b)
+	enc.WriteBytes(p.ObjectKey)
+	if p.VersionMajor > 1 || (p.VersionMajor == 1 && p.VersionMinor >= 1) {
+		enc.EncodeULong(0) // 0 TaggedComponents (required for IIOP 1.1+)
 	}
-	enc.EncodeULong(0) // 0 TaggedComponents
-
-	// Wrap as CDR encapsulation: byte-order flag (1 = LittleEndian) + encoded data
-	return append([]byte{1}, enc.Bytes()...)
+	return enc.Bytes()
 }
 
 // NewIOR creates a new IOR with a single IIOP profile.
@@ -233,17 +227,14 @@ func NewIOR(typeID string, host string, port uint16, objectKey []byte) *IOR {
 // StringifyIOR encodes the IOR into the standard "IOR:..." stringified format.
 func (ior *IOR) StringifyIOR() string {
 	enc := cdr.NewEncoder(binary.LittleEndian)
+	enc.EncodeOctet(1) // CDR encapsulation byte-order flag (1 = LittleEndian) at offset 0
 	enc.EncodeString(ior.TypeID)
 	enc.EncodeULong(uint32(len(ior.Profiles))) //#nosec G115 -- profile count is always small
 	for _, p := range ior.Profiles {
 		enc.EncodeULong(p.Tag)
 		enc.EncodeULong(uint32(len(p.ProfileData))) //#nosec G115 -- profile data is bounded
-		for _, b := range p.ProfileData {
-			enc.EncodeOctet(b)
-		}
+		enc.WriteBytes(p.ProfileData)
 	}
 
-	// Wrap as CDR encapsulation: byte-order flag (1 = LittleEndian) + encoded data
-	iorBytes := append([]byte{1}, enc.Bytes()...)
-	return "IOR:" + hex.EncodeToString(iorBytes)
+	return "IOR:" + hex.EncodeToString(enc.Bytes())
 }
