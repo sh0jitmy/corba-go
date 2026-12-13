@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
             fail("ReverseSeq length mismatch");
         }
         for (CORBA::ULong i = 0; i < 5; ++i) {
-            if ((*seq_out)[i] != static_cast<CORBA::Long>(5 - i)) {
+            if (seq_out[i] != static_cast<CORBA::Long>(5 - i)) {
                 fail("ReverseSeq element mismatch at index " + std::to_string(i));
             }
         }
