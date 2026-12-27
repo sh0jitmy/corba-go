@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.1.4](https://github.com/sh0jitmy/corba-go/compare/v0.1.3...v0.1.4) - 2026-12-27
+
+- chore(deps): bump GitHub Actions from Dependabot PRs by @sh0jitmy in https://github.com/sh0jitmy/corba-go/pull/30
+
 ## [v0.1.3](https://github.com/sh0jitmy/corba-go/compare/v0.1.2...v0.1.3) - 2026-12-13
 - docs: add English documentation and sync bilingual docs by @sh0jitmy in https://github.com/sh0jitmy/corba-go/pull/28
 
